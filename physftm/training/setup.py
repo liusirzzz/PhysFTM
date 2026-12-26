@@ -642,6 +642,11 @@ def build_model_context(config, data_ctx, ddp_state, device):
                 "[warn] core_update_mode=adam skips CG core solve; lambda_core_ridge, beta_core_tv, and als_core_* only apply to core_update_mode=cg."
             )
     if ddp_state["distributed"]:
+        if is_main_process(ddp_state):
+            print(
+                "[warn] Spatial training uses module-level updates and per-rank core "
+                "state. Synchronization is unverified. Use one process for reported runs."
+            )
         model = DDP(
             model,
             device_ids=[ddp_state["local_rank"]],

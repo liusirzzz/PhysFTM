@@ -6,7 +6,9 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-DEFAULT_SOURCE_DIR = Path("data/raw/ns2d/nu_1e-4_shape_128x128x201_dt_1e-1")
+DEFAULT_SOURCE_DIR = Path(
+    "data/raw/ns2d/nu_1e-4_shape_128x128x201_dt_1e-1_fields_uvomega"
+)
 DEFAULT_OUTPUT_DIR = Path("data/processed/ns2d")
 DEFAULT_EVAL_MASK_RATIOS = (0.15, 0.1, 0.05, 0.03, 0.01)
 SAMPLE_DIR_PATTERN = re.compile("^\\d+$")

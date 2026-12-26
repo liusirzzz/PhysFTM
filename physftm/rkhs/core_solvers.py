@@ -14,6 +14,8 @@ def _cg_solve(
     x0: Optional[Tensor] = None,
     max_iter: int = 50,
     tol: float = 1e-06,
+    *,
+    coupled_time: bool = False,
 ) -> Tensor:
     """Conjugate gradient solver for SPD systems Ax=b.
 
@@ -21,35 +23,39 @@ def _cg_solve(
       matvec: callable(v)->Av
       b: (...,N)
       x0: (...,N)
+      coupled_time: solve (...,T,N) as one system per trajectory when the
+        operator couples frames. Otherwise solve each frame independently.
     """
+    dims = (-2, -1) if coupled_time else (-1,)
+    tiny = torch.finfo(b.dtype).tiny
     if x0 is None:
         x = torch.zeros_like(b)
     else:
         x = x0.clone()
     r = b - matvec(x)
     p = r.clone()
-    rs_old = (r * r).sum(dim=-1, keepdim=True)
-    b_norm = b.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    rs_old = (r * r).sum(dim=dims, keepdim=True)
+    b_norm = torch.linalg.vector_norm(b, dim=dims, keepdim=True).clamp_min(tiny)
     converged = torch.sqrt(rs_old) <= tol * b_norm
     if converged.all():
         return x
     for _ in range(max_iter):
         Ap = matvec(p)
-        denom = (p * Ap).sum(dim=-1, keepdim=True)
+        denom = (p * Ap).sum(dim=dims, keepdim=True)
         valid = ~converged & torch.isfinite(denom) & (denom > 0)
         if not valid.any():
             break
         alpha = torch.zeros_like(rs_old)
-        alpha = torch.where(valid, rs_old / denom.clamp_min(1e-12), alpha)
+        alpha = torch.where(valid, rs_old / denom.clamp_min(tiny), alpha)
         x = x + alpha * p
         r = r - alpha * Ap
-        rs_new = (r * r).sum(dim=-1, keepdim=True)
+        rs_new = (r * r).sum(dim=dims, keepdim=True)
         converged_new = torch.sqrt(rs_new) <= tol * b_norm
         converged = converged | converged_new | ~valid
         if converged.all():
             break
         beta = torch.zeros_like(rs_old)
-        beta = torch.where(valid, rs_new / rs_old.clamp_min(1e-12), beta)
+        beta = torch.where(valid, rs_new / rs_old.clamp_min(tiny), beta)
         p = torch.where(valid, r + beta * p, torch.zeros_like(p))
         rs_old = torch.where(valid, rs_new, rs_old)
     return x
@@ -170,7 +176,9 @@ def ridge_tv_solve_core_2d_from_sparse_mask(
             out[:, 1:-1] = 2 * x[:, 1:-1] - x[:, 0:-2] - x[:, 2:]
         return out
 
-    wy = w_obs * y_obs
+    # Missing entries in the union may contain NaNs, even on observed sites
+    # of another trajectory. Zero the fill value before applying its weight.
+    wy = w_obs * torch.where(w_obs > 0, y_obs, 0.0)
     b_mat = torch.einsum("nr, ns, btn -> btrs", U_obs, V_obs, wy)
     b_vec = b_mat.reshape(B, T, P)
 
@@ -189,7 +197,10 @@ def ridge_tv_solve_core_2d_from_sparse_mask(
     x0 = None
     if initial_core is not None:
         x0 = initial_core.reshape(B, T, P).to(dtype=b_vec.dtype, device=b_vec.device)
-    sol = _cg_solve(matvec, b_vec, x0=x0, max_iter=max_cg_iter, tol=cg_tol)
+    sol = _cg_solve(
+        matvec, b_vec, x0=x0, max_iter=max_cg_iter, tol=cg_tol,
+        coupled_time=T > 1 and beta_tv > 0,
+    )
     return sol.reshape(B, T, Ru, Rv).to(orig_dtype)
 
 
@@ -237,7 +248,8 @@ def ridge_tv_solve_core_3d_from_sparse_mask(
     y_obs = y[..., 0][:, :, di, hi, wi]
     m_obs = mask[..., 0][:, :, di, hi, wi]
     P = Ru * Rv * Rw
-    b_mat = torch.einsum("nr,ns,nq,btn->btrsq", Uo, Vo, Wo, m_obs * y_obs)
+    wy = m_obs * torch.where(m_obs > 0, y_obs, 0.0)
+    b_mat = torch.einsum("nr,ns,nq,btn->btrsq", Uo, Vo, Wo, wy)
     b_vec = b_mat.reshape(B, T, P)
     lambda_ridge = float(max(lambda_ridge, 1e-12))
 
@@ -266,5 +278,8 @@ def ridge_tv_solve_core_3d_from_sparse_mask(
         if initial_core is None
         else initial_core.reshape(B, T, P).to(dtype=b_vec.dtype, device=b_vec.device)
     )
-    sol = _cg_solve(matvec, b_vec, x0=x0, max_iter=max_cg_iter, tol=cg_tol)
+    sol = _cg_solve(
+        matvec, b_vec, x0=x0, max_iter=max_cg_iter, tol=cg_tol,
+        coupled_time=T > 1 and beta_tv > 0,
+    )
     return sol.reshape(B, T, Ru, Rv, Rw).to(y.dtype)

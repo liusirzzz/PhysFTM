@@ -7,9 +7,9 @@ time-varying observation masks.
 
 Example::
 
-    python scripts/heat3d_dataProcess.py
+    python scripts/preprocess/heat3d.py
 
-The default output is ``raw_data/Heat3D``.  Data are stored as
+The default output is ``data/processed/heat3d``.  Data are stored as
 ``(sample, time, x, y, z)``; masks use the same shape without a channel axis.
 """
 

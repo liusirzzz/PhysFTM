@@ -7,6 +7,8 @@ def _map_time_coords_to_physical(query_times, source_times, source_physical_time
     return np.interp(query, source, physical).astype(np.float32)
 
 
+from physftm.local_calibration import calibration_gram
+from physftm.local_ode import LocalODE
 from physftm.pde.query_fd import (
     build_dense_field_query_fn_3d,
     compute_heat3d_pde_loss_fd_query,
@@ -1244,7 +1246,7 @@ def _build_cubic_hermite_baseline_and_gate(
         exact_right = torch.abs(target_times - right_t) <= float(match_tol)
         before_first = target_times <= obs_times[0] + float(match_tol)
         after_last = target_times >= obs_times[-1] - float(match_tol)
-        inside = ~before_first & ~after_last & (right > left)
+        inside = ~(before_first | after_last | exact_left | exact_right) & (right > left)
         baseline_cur = torch.empty((Q, flat_dim), dtype=dtype, device=device)
         baseline_cur[before_first] = obs_flat[0]
         baseline_cur[after_last] = obs_flat[-1]
@@ -1284,6 +1286,15 @@ def _run_temporal_head_on_grid(
     args,
     device,
 ):
+    if temporal_method == "local_ode":
+        return temporal_model.predict(
+            anchor_series_np, obs_time_mask_np, source_times_np, target_times_np,
+            float(args.query_time_match_tol),
+        )
+    if temporal_method not in ("hermite", "odernn"):
+        raise ValueError(f"Unknown temporal method: {temporal_method}")
+    if (temporal_model is None) != (temporal_method == "hermite"):
+        raise ValueError("Only Hermite may run without a temporal model")
     return _run_temporal_residual_model(
         model=temporal_model,
         anchor_series_np=anchor_series_np,
@@ -2362,7 +2373,8 @@ def _run_temporal_residual_model(
     args,
     device,
 ):
-    model.eval()
+    if model is not None:
+        model.eval()
     anchor_core_t = torch.as_tensor(
         anchor_series_np, dtype=torch.float32, device=device
     )
@@ -2381,13 +2393,16 @@ def _run_temporal_residual_model(
         match_tol=float(args.query_time_match_tol),
     )
     with torch.no_grad():
-        residual_core_t = model(
-            anchor_core=anchor_core_t,
-            source_times=source_times_t,
-            obs_time_mask=obs_mask_t,
-            target_times=target_times_t,
-            baseline_core=baseline_core_t,
-        )
+        if model is None:
+            residual_core_t = torch.zeros_like(baseline_core_t)
+        else:
+            residual_core_t = model(
+                anchor_core=anchor_core_t,
+                source_times=source_times_t,
+                obs_time_mask=obs_mask_t,
+                target_times=target_times_t,
+                baseline_core=baseline_core_t,
+            )
     core_final_t = _apply_temporal_residual_to_baseline(
         baseline_core_t, gate_t, residual_core_t
     )
@@ -2402,7 +2417,8 @@ def _run_temporal_residual_model(
             if matches.size == 0:
                 continue
             target_idx = int(matches[0])
-            matched_anchor_count += 1
+            # Count distinct times with an actual anchor in at least one sequence.
+            matched_anchor_count += int(np.any(obs_time_mask_np[:, source_idx]))
             for batch_idx in range(int(core_final_t.shape[0])):
                 if bool(obs_time_mask_np[batch_idx, source_idx]):
                     core_final_t[batch_idx, target_idx] = anchor_core_t[
@@ -2719,8 +2735,56 @@ def _load_evaluation_ground_truth_data(
     return clean_data
 
 
+def _check_calibration_source(ftm_manifest, train_data_path, train_metadata_path):
+    """Saved spatial cores are indexed by row, so shapes alone cannot pair them."""
+    source = ftm_manifest.get("source_data_manifest_path")
+    if not source or not os.path.isfile(source):
+        raise ValueError("LocalE training requires the original spatial training manifest")
+    data, metadata, _ = resolve_split_paths(data_manifest_path=source, split="train")
+    if not (os.path.samefile(data, train_data_path)
+            and os.path.samefile(metadata, train_metadata_path)):
+        raise ValueError(
+            "LocalE must use the same training data and metadata as the spatial cores. "
+            "Use the original base manifest to prevent training row mismatches."
+        )
+
+
+def _temporal_checkpoint_to_load(args):
+    """Never report a freshly initialized zero-residual head as inference."""
+    method = str(args.temporal_method).lower()
+    if method == "hermite":
+        if not args.do_inference:
+            raise ValueError("Hermite is an inference-only baseline")
+        return None
+    path = str(args.temporal_model_path or "")
+    if method == "local_ode" and path and not path.endswith(".npz"):
+        raise ValueError("LocalE needs its own .npz path, separate from ODE-RNN .pth")
+    if args.temporal_load_if_exists and path:
+        if method == "odernn":
+            best = os.path.splitext(path)[0] + "_best.pth"
+            if os.path.isfile(best):
+                return best
+        if os.path.isfile(path):
+            return path
+    if (args.do_inference and args.temporal_load_if_exists) or (
+        method == "odernn" and not args.temporal_train_epochs
+    ):
+        raise FileNotFoundError(
+            f"No {method} checkpoint loaded from {path!r}. "
+            "Supply trained weights or select --temporal_method hermite."
+        )
+    if method == "local_ode":
+        if args.temporal_save_model and path and os.path.exists(path):
+            raise FileExistsError("Use a new .npz path to protect existing LocalE replicas")
+        if float(args.lambda_pde_point) != 0:
+            raise ValueError("LocalE training uses the field Gram only. Set lambda_pde_point=0.")
+    return None
+
+
 def main():
     args = _parse_args()
+    method = str(args.temporal_method).lower()
+    load_path = _temporal_checkpoint_to_load(args)
     device = torch.device(
         args.device if args.device else "cuda" if torch.cuda.is_available() else "cpu"
     )
@@ -2779,22 +2843,7 @@ def main():
             manifest_preview = json.load(manifest_handle)
         validation_split = "val"
         if "val" not in manifest_preview.get("splits", {}):
-            requested_model_path = str(args.temporal_model_path or "")
-            requested_model_best_path = (
-                os.path.splitext(requested_model_path)[0] + "_best.pth"
-                if requested_model_path
-                else ""
-            )
-            odernn_checkpoint_ready = False
-            odernn_checkpoint_ready = bool(
-                int(args.temporal_load_if_exists) == 1
-                and requested_model_path
-                and (
-                    os.path.isfile(requested_model_path)
-                    or os.path.isfile(requested_model_best_path)
-                )
-            )
-            can_reuse_test_split = "odernn" in set() or odernn_checkpoint_ready
+            can_reuse_test_split = args.do_inference and (method == "hermite" or load_path)
             if can_reuse_test_split and "test" in manifest_preview.get("splits", {}):
                 validation_split = "test"
                 print(
@@ -2802,7 +2851,7 @@ def main():
                 )
             else:
                 raise KeyError(
-                    f"Data manifest has no val split and temporal_method={'odernn'!r} requires one."
+                    f"Data manifest has no val split and temporal_method={method!r} requires one."
                 )
         print(f"[stage] resolving split paths | split={validation_split}")
         data_path, metadata_path, data_manifest = resolve_split_paths(
@@ -2833,8 +2882,9 @@ def main():
         num_samples = int(data.shape[0])
         nt = int(data.shape[1])
         batch_size = max(int(args.batch_size), 1)
-        obs_ratio_list = _parse_float_list_csv(
-            args.temporal_obs_ratio_list, "--temporal_obs_ratio_list"
+        obs_ratio_list = (
+            _parse_float_list_csv(args.temporal_obs_ratio_list, "--temporal_obs_ratio_list")
+            if method == "odernn" else []
         )
         time_indices = _parse_plot_time_indices(args.plot_time_indices, nt)
         time_values = _artifact_time_values(ftm_manifest, ind_uni[3])
@@ -2888,7 +2938,7 @@ def main():
             f"shared_basis_multichannel: {shared_basis_multichannel} | channels: {channel_names}"
         )
         print(f"temporal core shape: {tuple(core_train_np.shape)}")
-        print(f"temporal_method: {str('odernn').lower()}")
+        print(f"temporal_method: {method}")
         print(f"temporal_model_space: {str('core').lower()}")
         print(f"rank: {rank}")
         temporal_dataset_type = _resolve_temporal_pde_dataset_type(
@@ -2945,33 +2995,28 @@ def main():
         validation_data_path = data_path
         validation_metadata_path = metadata_path
         validation_data_manifest = data_manifest
-        temporal_model_path = args.temporal_model_path or os.path.join(
-            results_dir, "temporal_residual_odernn.pth"
+        default_name = "local_ode.npz" if method == "local_ode" else "temporal_residual_odernn.pth"
+        temporal_model_path = load_path or args.temporal_model_path or os.path.join(
+            results_dir, default_name
         )
-        if args.temporal_save_model:
+        training = method != "hermite" and load_path is None
+        if training and args.temporal_save_model:
             os.makedirs(
                 os.path.dirname(os.path.abspath(temporal_model_path)), exist_ok=True
             )
-        temporal_model_best_path = (
-            os.path.splitext(temporal_model_path)[0] + "_best.pth"
-        )
-        load_existing_model = os.path.exists(
-            temporal_model_best_path
-        ) or os.path.exists(temporal_model_path)
         train_data_norm = None
         train_data_t = None
         train_mask_np = None
         mean_core_np = np.mean(core_train_np, axis=0, dtype=np.float64).astype(
             np.float32
         )
-        load_train_split_for_temporal = "odernn" == "odernn" and (
-            not (int(args.temporal_load_if_exists) == 1 and load_existing_model)
-        )
-        if load_train_split_for_temporal or False:
+        if training:
             print("[stage] loading train split full field")
             train_data_path, train_metadata_path, _ = resolve_split_paths(
                 data_manifest_path=data_manifest_path, split="train"
             )
+            if method == "local_ode":
+                _check_calibration_source(ftm_manifest, train_data_path, train_metadata_path)
             train_ind_uni, train_data_extract, train_mask_np = (
                 _load_large_data_flexible(train_data_path, train_metadata_path)
             )
@@ -2998,12 +3043,56 @@ def main():
             "hidden_dim": int(args.temporal_hidden_dim),
             "ode_hidden_dim": int(args.temporal_ode_hidden_dim),
         }
-        if int(args.temporal_load_if_exists) == 1 and load_existing_model:
-            load_path = (
-                temporal_model_best_path
-                if os.path.exists(temporal_model_best_path)
-                else temporal_model_path
+        if method == "hermite":
+            temporal_model_arch = "hermite"
+            temporal_model_path = None
+        elif method == "local_ode":
+            temporal_model_arch = LocalODE.arch
+            replica = int(args.local_ode_replica)
+            seed = int(args.temporal_train_seed)
+            # Vary initialization alone across replicas, with a common training schedule.
+            torch.manual_seed(seed + replica - 1)
+            temporal_model = LocalODE(
+                TemporalResidualODERNN(1, 16, 16).to(device),
+                _build_cubic_hermite_baseline_and_gate,
+                mean_core_np, time_values, basis_path=basis_path,
             )
+            if load_path:
+                temporal_model.load(load_path, replica)
+                print(f"loaded LocalE replica {replica} from {load_path}")
+            else:
+                temporal_model.indices(np.asarray(train_ind_uni[3]).reshape(-1), time_values, 1e-7)
+                calibration_batch = min(batch_size, 4)
+
+                def solve(data_t, mask_np):
+                    return _solve_anchor_cores_for_dataset(
+                        data_t=data_t, mask_np=mask_np,
+                        core_train_np=None, mean_core_np=mean_core_np,
+                        train_data_norm=None, train_mask_np=None,
+                        precomputed_basis=precomputed_basis,
+                        basis_function=basis_function, ind_input=ind_input, rank=rank,
+                        shared_basis_multichannel=shared_basis_multichannel,
+                        args=args, device=device, batch_size=calibration_batch,
+                    )[0]
+
+                print("[LocalE] building calibration Gram from training observations and saved cores")
+                gram = calibration_gram(
+                    train_data_t=train_data_t, train_mask_np=train_mask_np,
+                    core_train_np=core_train_np, mean_core_np=mean_core_np,
+                    precomputed_basis=precomputed_basis, norm_stats=norm_stats,
+                    shared_basis_multichannel=shared_basis_multichannel,
+                    solve=solve, batch_size=calibration_batch,
+                    sensor_ratio=float(args.local_ode_sensor_ratio), seed=seed,
+                )
+                temporal_model.fit(
+                    gram, steps=int(args.local_ode_steps), seed=seed,
+                    lr=float(args.temporal_train_lr),
+                    weight_decay=float(args.temporal_train_weight_decay),
+                )
+                if args.temporal_save_model:
+                    temporal_model.save(temporal_model_path, replica)
+                    print(f"saved LocalE replica {replica} to {temporal_model_path}")
+        elif load_path:
             print("[stage] loading temporal residual model checkpoint")
             payload = torch.load(load_path, map_location=device, weights_only=False)
             checkpoint_arch = _detect_temporal_checkpoint_arch(payload)
@@ -3032,6 +3121,8 @@ def main():
                 ) from exc
             print(f"loaded temporal residual model: {load_path} arch={checkpoint_arch}")
         else:
+            temporal_model_best_path = os.path.splitext(temporal_model_path)[0] + "_best.pth"
+            torch.manual_seed(int(args.temporal_train_seed))
             temporal_model = TemporalResidualODERNN(**temporal_model_kwargs).to(device)
             print(
                 "temporal residual training:",
@@ -3248,7 +3339,7 @@ def main():
         inference_timings["anchor_prepare_seconds"] = float(
             time.perf_counter() - anchor_prepare_t0
         )
-        print(f"[stage] running temporal {'odernn'} head on eval grid")
+        print(f"[stage] running temporal {method} head on eval grid")
         _sync_device_if_needed(device)
         temporal_head_t0 = time.perf_counter()
         (
@@ -3258,7 +3349,7 @@ def main():
             core_final_np,
             eval_matched_anchor_count,
         ) = _run_temporal_head_on_grid(
-            temporal_method="odernn",
+            temporal_method=method,
             temporal_model=temporal_model,
             anchor_series_np=anchor_series_np,
             source_times_np=time_values,
@@ -3274,7 +3365,7 @@ def main():
             core_query_final_np = core_final_np
             query_matched_anchor_count = eval_matched_anchor_count
         else:
-            print(f"[stage] running temporal {'odernn'} head on query grid")
+            print(f"[stage] running temporal {method} head on query grid")
             (
                 baseline_query_np,
                 gate_query_np,
@@ -3282,7 +3373,7 @@ def main():
                 core_query_final_np,
                 query_matched_anchor_count,
             ) = _run_temporal_head_on_grid(
-                temporal_method="odernn",
+                temporal_method=method,
                 temporal_model=temporal_model,
                 anchor_series_np=anchor_series_np,
                 source_times_np=time_values,
@@ -3345,12 +3436,12 @@ def main():
                 value / max(num_samples, 1)
             )
         temporal_head_scope_text = (
-            "temporal_head_forward = ODE-RNN residual model forward on eval/query grid"
+            f"temporal_head_forward = {method} forward on eval/query grid"
         )
         timing_payload = {
             "scope": f"test split only; anchor_prepare = observed-time anchor core solve plus optional anchor decode; {temporal_head_scope_text}; decode_eval_metrics = eval-grid decode plus relL2 metric accumulation; pre_pde_total excludes PDE residual, SSIM, plots, and file saving",
             "num_sequences": int(num_samples),
-            "temporal_method": "odernn",
+            "temporal_method": method,
             "anchor_prepare_seconds": float(
                 inference_timings["anchor_prepare_seconds"]
             ),
@@ -3382,7 +3473,7 @@ def main():
         print(
             "temporal inference timing:",
             f"anchor={timing_payload['anchor_prepare_per_sequence_seconds']:.6f}s/seq",
-            f"{'odernn'}={timing_payload['temporal_head_forward_per_sequence_seconds']:.6f}s/seq",
+            f"{method}={timing_payload['temporal_head_forward_per_sequence_seconds']:.6f}s/seq",
             f"decode={timing_payload['decode_eval_metrics_per_sequence_seconds']:.6f}s/seq",
             f"pre_pde_total={timing_payload['pre_pde_total_per_sequence_seconds']:.6f}s/seq",
         )
@@ -3396,7 +3487,7 @@ def main():
                 pde_series_final_np = core_query_final_np
                 pde_query_matched_anchor_count = query_matched_anchor_count
             else:
-                print(f"[stage] running temporal {'odernn'} head on PDE time grid")
+                print(f"[stage] running temporal {method} head on PDE time grid")
                 (
                     _baseline_pde_np,
                     _gate_pde_np,
@@ -3404,7 +3495,7 @@ def main():
                     pde_series_final_np,
                     pde_query_matched_anchor_count,
                 ) = _run_temporal_head_on_grid(
-                    temporal_method="odernn",
+                    temporal_method=method,
                     temporal_model=temporal_model,
                     anchor_series_np=anchor_series_np,
                     source_times_np=time_values,
@@ -3629,7 +3720,7 @@ def main():
                 spatial_order if spatial_dim == 3 else ("u", "v"), dtype=object
             ),
             "channel_names": np.asarray(channel_names, dtype=object),
-            "temporal_method": np.asarray("odernn"),
+            "temporal_method": np.asarray(method),
             "temporal_model_space": np.asarray("core"),
         }
         for spectral_key in (
@@ -3682,25 +3773,10 @@ def main():
             "beta_core_tv": float(args.beta_core_tv),
             "cg_max_iter": int(args.cg_max_iter),
             "cg_tol": float(args.cg_tol),
-            "temporal_method": "odernn",
-            "temporal_hidden_dim": int(args.temporal_hidden_dim),
-            "temporal_ode_hidden_dim": int(args.temporal_ode_hidden_dim),
+            "temporal_method": method,
             "temporal_model_arch": temporal_model_arch,
             "temporal_model_space": "core",
-            "temporal_train_epochs": int(args.temporal_train_epochs),
-            "temporal_train_batch_size": int(args.temporal_train_batch_size),
-            "temporal_train_lr": float(args.temporal_train_lr),
-            "temporal_train_time_mask_mechanisms": _temporal_time_mask_modes(
-                args, kind="train"
-            ),
-            "temporal_val_time_mask_mechanisms": _temporal_time_mask_modes(
-                args, kind="val"
-            ),
-            "temporal_train_keep_ratio": float(args.temporal_train_keep_ratio),
-            "temporal_obs_ratio_list": [float(x) for x in obs_ratio_list],
-            "temporal_core_loss_weight": float(args.temporal_core_loss_weight),
-            "lambda_pde_point": float(args.lambda_pde_point),
-            "pde_start_step": int(args.pde_start_step),
+            "temporal_method_trained_in_run": training,
             "pde_monitor_always": bool(args.pde_monitor_always),
             "pde_monitor_point": bool(args.pde_monitor_point),
             "skip_ssim": bool(int(args.skip_ssim)),
@@ -3820,6 +3896,36 @@ def main():
             "protocol_rmse_mask_semantics": "sampled_at_another_time_per_trajectory",
         }
         metrics.update(test_pde_metrics)
+        if method == "odernn":
+            metrics.update({
+                "temporal_hidden_dim": int(args.temporal_hidden_dim),
+                "temporal_ode_hidden_dim": int(args.temporal_ode_hidden_dim),
+                "temporal_train_epochs": int(args.temporal_train_epochs),
+                "temporal_train_batch_size": int(args.temporal_train_batch_size),
+                "temporal_train_lr": float(args.temporal_train_lr),
+                "temporal_train_time_mask_mechanisms": _temporal_time_mask_modes(
+                    args, kind="train"
+                ),
+                "temporal_val_time_mask_mechanisms": _temporal_time_mask_modes(
+                    args, kind="val"
+                ),
+                "temporal_train_keep_ratio": float(args.temporal_train_keep_ratio),
+                "temporal_obs_ratio_list": [float(x) for x in obs_ratio_list],
+                "temporal_core_loss_weight": float(args.temporal_core_loss_weight),
+                "lambda_pde_point": float(args.lambda_pde_point),
+                "pde_start_step": int(args.pde_start_step),
+            })
+        elif method == "local_ode":
+            metrics.update({
+                "local_ode_replica": int(args.local_ode_replica),
+                "local_ode_steps_in_run": int(args.local_ode_steps) if training else 0,
+                "local_ode_gain": temporal_model.gain,
+                "temporal_hidden_dim": 16,
+                "temporal_ode_hidden_dim": 16,
+                "temporal_baseline": "train_mean_hermite",
+            })
+        else:
+            metrics["temporal_baseline"] = "hermite"
         metrics.update(extra_metrics)
         metrics.update(temporal_protocol_metrics)
         metrics_path = os.path.join(results_dir, "metrics.json")
@@ -3849,7 +3955,7 @@ def main():
         print(
             "temporal inference timing:",
             f"anchor={metrics['temporal_anchor_prepare_per_sequence_seconds']:.6f}s/seq",
-            f"{'odernn'}={metrics['temporal_head_forward_per_sequence_seconds']:.6f}s/seq",
+            f"{method}={metrics['temporal_head_forward_per_sequence_seconds']:.6f}s/seq",
             f"decode={metrics['temporal_decode_eval_metrics_per_sequence_seconds']:.6f}s/seq",
             f"pre_pde_total={metrics['temporal_inference_pre_pde_per_sequence_seconds']:.6f}s/seq",
         )

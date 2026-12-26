@@ -21,7 +21,7 @@ temporal:
   override_anchor_times: true
   load_if_exists: true
   save_model: true
-  model_path: ${oc.env:PHYSFTM_AC_TEMPORAL_MODEL}
+  model_path: ${oc.env:PHYSFTM_AC_TEMPORAL_MODEL,null}
   query:
     times: []
     start: null

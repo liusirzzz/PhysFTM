@@ -3,8 +3,8 @@ Dataset generator for the 3D heat equation solver.
 
 Each sample = one random initial condition (sum of random Gaussian blobs)
 solved with solve_heat3d(). Solutions are saved one .npz per sample under
-./dataset/, and the IC parameters of every sample are logged to
-./dataset/metadata.csv for reproducibility.
+data/raw/heat3d/, and the IC parameters of every sample are logged to
+data/raw/heat3d/metadata.csv for reproducibility.
 
 Multiprocessing is used to generate samples in parallel.
 
@@ -91,7 +91,7 @@ if __name__ == "__main__":
     N_SAMPLES = 200
     N_WORKERS = 16
     SEED0 = 0
-    DATASET_DIR.mkdir(exist_ok=True)
+    DATASET_DIR.mkdir(parents=True, exist_ok=True)
     jobs = [(SEED0 + i, cfg) for i in range(N_SAMPLES)]
     with Pool(N_WORKERS) as pool:
         results = pool.map(generate_one, jobs)

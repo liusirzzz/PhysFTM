@@ -6,12 +6,10 @@ from physftm.artifacts.loading import inverse_normalize_tensor
 
 
 def evaluate(model, loader, ind_input, ddp_state, device, norm_stats):
+    """Score all dense physical scalars, pooling errors before taking roots."""
     model.eval()
-    rmse_sum = torch.tensor(0.0, device=device)
-    mae_sum = torch.tensor(0.0, device=device)
-    rel_l2_num_sum = torch.tensor(0.0, device=device)
-    rel_l2_den_sum = torch.tensor(0.0, device=device)
-    count = torch.tensor(0.0, device=device)
+    totals = torch.zeros(4, dtype=torch.float64, device=device)
+    squared_error, absolute_error, target_energy, count = totals.unbind()
     with torch.no_grad():
         for data, _mask, batch_ind in loader:
             data = data.to(device, non_blocking=True)
@@ -24,16 +22,13 @@ def evaluate(model, loader, ind_input, ddp_state, device, norm_stats):
             output_phys = inverse_normalize_tensor(output, norm_stats)
             data_phys = inverse_normalize_tensor(data, norm_stats)
             diff = output_phys - data_phys
-            rmse_sum += torch.sqrt(torch.mean(diff**2))
-            mae_sum += torch.mean(torch.abs(diff))
-            rel_l2_num_sum += torch.sum(diff**2)
-            rel_l2_den_sum += torch.sum(data_phys**2)
-            count += 1
+            squared_error += diff.square().sum(dtype=totals.dtype)
+            absolute_error += diff.abs().sum(dtype=totals.dtype)
+            target_energy += data_phys.square().sum(dtype=totals.dtype)
+            count += diff.numel()
     if ddp_state["distributed"]:
-        dist.all_reduce(rmse_sum, op=dist.ReduceOp.SUM)
-        dist.all_reduce(mae_sum, op=dist.ReduceOp.SUM)
-        dist.all_reduce(rel_l2_num_sum, op=dist.ReduceOp.SUM)
-        dist.all_reduce(rel_l2_den_sum, op=dist.ReduceOp.SUM)
-        dist.all_reduce(count, op=dist.ReduceOp.SUM)
-    rel_l2 = torch.sqrt(rel_l2_num_sum / rel_l2_den_sum.clamp_min(1e-12))
-    return ((rmse_sum / count).item(), (mae_sum / count).item(), rel_l2.item())
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+    rmse = torch.sqrt(squared_error / count)
+    mae = absolute_error / count
+    rel_l2 = torch.sqrt(squared_error / target_energy.clamp_min(1e-12))
+    return rmse.item(), mae.item(), rel_l2.item()

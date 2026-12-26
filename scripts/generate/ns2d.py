@@ -160,9 +160,7 @@ def build_runtime_config(overrides: dict | None = None) -> RuntimeConfig:
     }
     if overrides:
         settings.update(overrides)
-    output_root = Path(settings["OUTPUT_ROOT"])
-    if not output_root.is_absolute():
-        output_root = (Path(__file__).resolve().parent / output_root).resolve()
+    output_root = Path(settings["OUTPUT_ROOT"]).resolve()
     config = RuntimeConfig(
         nu=float(settings["NU"]),
         solve_nx=int(settings["SOLVE_NX"]),

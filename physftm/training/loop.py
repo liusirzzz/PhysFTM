@@ -719,7 +719,7 @@ class TrainingLoop:
             )
             if is_main_process(self.ddp_state):
                 print(
-                    f"full field eval (physical, step=0 pre-update) lr={current_optimizer_lr(self.model_ctx.optimizer, self.config.learning_rate):.3e} rmse: {init_rmse} mae: {init_mae} rel_l2: {init_rel_l2}"
+                    f"full field eval (physical, train split, step=0 pre-update) lr={current_optimizer_lr(self.model_ctx.optimizer, self.config.learning_rate):.3e} rmse: {init_rmse} mae: {init_mae} rel_l2: {init_rel_l2}"
                 )
 
     def run(self):
@@ -869,7 +869,7 @@ class TrainingLoop:
                     best_step = step
                 if is_main_process(self.ddp_state):
                     print(
-                        f"full field eval (physical) lr={current_optimizer_lr(self.model_ctx.optimizer, self.config.learning_rate):.3e} rmse: {rmse} mae: {mae} rel_l2: {rel_l2}"
+                        f"full field eval (physical, train split) lr={current_optimizer_lr(self.model_ctx.optimizer, self.config.learning_rate):.3e} rmse: {rmse} mae: {mae} rel_l2: {rel_l2}"
                     )
                 if self.checkpoint_callback is not None:
                     self.checkpoint_callback(

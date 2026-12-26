@@ -82,6 +82,9 @@ class TemporalOdernnConfig:
 @dataclass
 class TemporalHeadConfig:
     method: str = "odernn"
+    local_ode_replica: int = 1
+    local_ode_steps: int = 640
+    local_ode_sensor_ratio: float = 0.03
     model_space: str = "core"
     override_anchor_times: bool = True
     load_if_exists: bool = True
@@ -171,6 +174,9 @@ TEMPORAL_FLAT_PATHS = {
     "cg_tol": ("core", "cg_tol"),
     "prior_core_mode": ("core", "prior_core_mode"),
     "temporal_method": ("temporal", "method"),
+    "local_ode_replica": ("temporal", "local_ode_replica"),
+    "local_ode_steps": ("temporal", "local_ode_steps"),
+    "local_ode_sensor_ratio": ("temporal", "local_ode_sensor_ratio"),
     "temporal_model_space": ("temporal", "model_space"),
     "override_anchor_times": ("temporal", "override_anchor_times"),
     "temporal_load_if_exists": ("temporal", "load_if_exists"),
@@ -257,7 +263,7 @@ def _validate_temporal_config(config: RuntimeConfig) -> None:
     if not str(config.ftm_manifest_path or "").strip():
         raise ValueError("artifact.ftm_manifest_path is required")
     choices = {
-        "temporal_method": {"odernn"},
+        "temporal_method": {"odernn", "local_ode", "hermite"},
         "temporal_model_space": {"core"},
         "prior_core_mode": {"mean"},
         "pde_dataset_type": {"none", "auto", "ac", "ns", "heat3d", "ocean"},
@@ -285,6 +291,10 @@ def _validate_temporal_config(config: RuntimeConfig) -> None:
         )
     if int(config.temporal_hidden_dim) <= 0 or int(config.temporal_ode_hidden_dim) <= 0:
         raise ValueError("temporal.odernn hidden dimensions must be positive")
+    if int(config.local_ode_steps) < 1 or int(config.local_ode_replica) < 1:
+        raise ValueError("LocalE steps and replica index must be positive")
+    if not 0.0 < float(config.local_ode_sensor_ratio) <= 1.0:
+        raise ValueError("temporal.local_ode_sensor_ratio must be in (0,1]")
     if int(config.temporal_train_epochs) < 0:
         raise ValueError("temporal.odernn.train_epochs must be non-negative")
     if float(config.lambda_core_ridge) < 0.0 or float(config.beta_core_tv) < 0.0:
@@ -361,7 +371,10 @@ def _parse_args(argv=None):
     parser.add_argument("--device", default=None)
     parser.add_argument("--results_dir", default=None)
     parser.add_argument("--results_prefix", default=None)
-    parser.add_argument("--temporal_method", choices=["odernn"], default=None)
+    parser.add_argument("--temporal_method", choices=["odernn", "local_ode", "hermite"])
+    parser.add_argument("--local_ode_replica", type=int)
+    parser.add_argument("--local_ode_steps", type=int)
+    parser.add_argument("--local_ode_sensor_ratio", type=float)
     parser.add_argument("--temporal_model_path", default=None)
     parser.add_argument(
         "--allow_checkpoint_data_manifest_mismatch",
@@ -402,6 +415,9 @@ def _parse_args(argv=None):
         "results_dir",
         "results_prefix",
         "temporal_method",
+        "local_ode_replica",
+        "local_ode_steps",
+        "local_ode_sensor_ratio",
         "temporal_model_path",
         "allow_checkpoint_data_manifest_mismatch",
         "lambda_pde_point",
